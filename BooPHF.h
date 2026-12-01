@@ -5,6 +5,7 @@
 #pragma once
 #include <stdio.h>
 #include <climits>
+#include <stdexcept>
 #include <stdlib.h>
 #include <iostream>
 #include <math.h>
@@ -706,6 +707,18 @@ we need this 2-functors scheme because HashFunctors won't work with unordered_ma
 			return _bitArray[cell64];
 		}
 
+		// CACHEPROF: the words rank() scans (block start to pos)
+		void prefetchRankBlock(uint64_t pos) const
+		{
+			__builtin_prefetch(_bitArray + (pos / _nb_bits_per_rank_sample) * (_nb_bits_per_rank_sample / 64));
+		}
+		// CLUSTEROPT: prefetch the bit word and the rank sample for pos
+		void prefetch(uint64_t pos) const
+		{
+			__builtin_prefetch(_bitArray + (pos >> 6));
+			__builtin_prefetch(_ranks.data() + pos / _nb_bits_per_rank_sample);
+		}
+
 		//set bit pos to 1
 		void set(uint64_t pos)
 		{
@@ -778,6 +791,40 @@ we need this 2-functors scheme because HashFunctors won't work with unordered_ma
 			is.read(reinterpret_cast<char*>(_ranks.data()), (std::streamsize)(sizeof(_ranks[0]) * _ranks.size()));
 		}
 
+
+		// 9.5.1: load with size checks for untrusted input: the sizes must be consistent with each other and fit in
+		// budget bytes (decremented by what is read); the rank samples must be the ones build_ranks(offset) computes.
+		// Returns false (the vector is then unusable) instead of overflowing the array or allocating by a corrupt size.
+		bool loadChecked(std::istream& is, uint64_t& budget, uint64_t offset, uint64_t& endRank)
+		{
+			uint64_t size = 0, nchar = 0;
+			is.read(reinterpret_cast<char*>(&size), sizeof(size));
+			is.read(reinterpret_cast<char*>(&nchar), sizeof(nchar));
+			if (!is.good() || budget < 2 * sizeof(uint64_t)) return false;
+			budget -= 2 * sizeof(uint64_t);
+			if (nchar != 1ULL + size / 64ULL || nchar > budget / sizeof(uint64_t)) return false;
+			this->resize(size);
+			is.read(reinterpret_cast<char *>(_bitArray), (std::streamsize)(sizeof(uint64_t) * _nchar));
+			budget -= sizeof(uint64_t) * _nchar;
+			size_t sizer = 0;
+			is.read(reinterpret_cast<char *>(&sizer),  sizeof(size_t));
+			if (!is.good() || budget < sizeof(size_t)) return false;
+			budget -= sizeof(size_t);
+			const uint64_t expectedRanks = (_nchar + (_nb_bits_per_rank_sample / 64) - 1) / (_nb_bits_per_rank_sample / 64);
+			if (sizer != expectedRanks || sizer > budget / sizeof(uint64_t)) return false;
+			_ranks.resize(sizer);
+			is.read(reinterpret_cast<char*>(_ranks.data()), (std::streamsize)(sizeof(_ranks[0]) * _ranks.size()));
+			if (!is.good()) return false;
+			budget -= sizeof(uint64_t) * sizer;
+			uint64_t curent_rank = offset;
+			for (size_t ii = 0; ii < _nchar; ii++)
+			{
+				if (((ii*64) % _nb_bits_per_rank_sample) == 0 && _ranks[(ii*64) / _nb_bits_per_rank_sample] != curent_rank) return false;
+				curent_rank += popcount_64(_bitArray[ii]);
+			}
+			endRank = curent_rank;
+			return true;
+		}
 
 	protected:
 		uint64_t*  _bitArray;
@@ -876,7 +923,10 @@ we need this 2-functors scheme because HashFunctors won't work with unordered_ma
 		mphf( size_t n, Range const& input_range,int num_thread = 1,  double gamma = 2.0 , bool writeEach = true, bool progress =true, float perc_elem_loaded = 0.03) :
 		_gamma(gamma), _hash_domain(size_t(ceil(double(n) * gamma))), _nelem(n), _num_thread(num_thread), _percent_elem_loaded_for_fastMode (perc_elem_loaded), _withprogress(progress)
 		{
-			if(n ==0) return;
+			// GraphAligner: an empty key set (an empty k-mer bucket) gives an empty function: no levels, lookups return
+			// ULLONG_MAX, and save() writes defined values (before, _built, _nb_levels and _lastbitsetrank were left
+			// uninitialised here, so lookups read garbage and saved indexes held uninitialised bytes)
+			if(n ==0) { _built = false; _nb_levels = 0; _lastbitsetrank = 0; return; }
 
 			if (std::filesystem::exists(_sharedMemoryFolder)) _folder = _sharedMemoryFolder;
 			
@@ -954,6 +1004,50 @@ we need this 2-functors scheme because HashFunctors won't work with unordered_ma
 			_built = true;
 		}
 
+
+		// CLUSTEROPT: prefetch what lookup(elem) reads on the first level (most keys stop there)
+		// CACHEPROF (GA_MPHF_PF): second prefetch stage, after prefetchLookup's lines have arrived: walk the levels whose
+		// bit words are already cached, and prefetch the bit word and rank sample of the level where the walk stops
+		// (and the next one), so that lookup() does not miss on levels 2+. Reads only.
+		void prefetchLookupDeep(elem_t elem)
+		{
+			if(! _built) return;
+			hash_pair_t bbhash;
+			uint64_t h = 0;
+			int pf = 0;
+			for (int ii = 0; ii < (_nb_levels-1); ii++)
+			{
+				if (ii == 0) h = _hasher.h0(bbhash, elem);
+				else if (ii == 1) h = _hasher.h1(bbhash, elem);
+				else h = _hasher.next(bbhash);
+				uint64_t pos = fastrange64(h, _levels[ii].hash_domain);
+				if (ii >= 2)
+				{
+					// not yet cached: prefetch it and the next level, then stop
+					_levels[ii].bitset.prefetch(pos);
+					pf++;
+					if (pf >= 2) return;
+					continue;
+				}
+				if (_levels[ii].bitset.get(pos))
+				{
+					_levels[ii].bitset.prefetchRankBlock(pos);
+					return;
+				}
+			}
+		}
+		void prefetchLookup(elem_t elem)
+		{
+			if(! _built || _nb_levels < 2) return;
+			hash_pair_t bbhash;
+			uint64_t h = _hasher.h0(bbhash, elem);
+			_levels[0].bitset.prefetch(fastrange64(h, _levels[0].hash_domain));
+			if (_nb_levels > 2)
+			{
+				uint64_t h1 = _hasher.h1(bbhash, elem);
+				_levels[1].bitset.prefetch(fastrange64(h1, _levels[1].hash_domain));
+			}
+		}
 
 		uint64_t lookup(elem_t elem)
 		{
@@ -1183,6 +1277,61 @@ we need this 2-functors scheme because HashFunctors won't work with unordered_ma
 
 		}
 
+		// 9.5.1: load() for untrusted input of at most maxBytes bytes: throws std::runtime_error when a size or a rank
+		// is inconsistent, so that every later lookup() stays inside the arrays and returns ULLONG_MAX or a value
+		// below nbKeys(). The same object as load() on valid input.
+		void loadChecked(std::istream& is, uint64_t maxBytes)
+		{
+			auto corrupt = []() { throw std::runtime_error("Corrupt minimal perfect hash function in the seed index"); };
+			uint64_t budget = maxBytes;
+			is.read(reinterpret_cast<char*>(&_gamma), sizeof(_gamma));
+			is.read(reinterpret_cast<char*>(&_nb_levels), sizeof(_nb_levels));
+			is.read(reinterpret_cast<char*>(&_lastbitsetrank), sizeof(_lastbitsetrank));
+			is.read(reinterpret_cast<char*>(&_nelem), sizeof(_nelem));
+			const uint64_t headerBytes = sizeof(_gamma) + sizeof(_nb_levels) + sizeof(_lastbitsetrank) + sizeof(_nelem);
+			if (!is.good() || budget < headerBytes) corrupt();
+			budget -= headerBytes;
+			if (!(_gamma >= 1.0 && _gamma <= 1000.0) || _nb_levels < 0 || _nb_levels > 64 || _lastbitsetrank > _nelem || _nelem > budget * 8) corrupt();
+			_levels.resize(_nb_levels);
+			uint64_t rankOffset = 0;
+			for(int ii=0; ii<_nb_levels; ii++)
+			{
+				uint64_t endRank = 0;
+				if (!_levels[ii].bitset.loadChecked(is, budget, rankOffset, endRank)) corrupt();
+				rankOffset = endRank;
+			}
+			if (_nb_levels > 0 && rankOffset != _lastbitsetrank) corrupt();
+			_proba_collision = 1.0 -  pow(((_gamma*(double)_nelem -1 ) / (_gamma*(double)_nelem)),_nelem-1);
+			uint64_t previous_idx =0;
+			_hash_domain = (size_t)  (ceil(double(_nelem) * _gamma)) ;
+			for(int ii=0; ii<_nb_levels; ii++)
+			{
+				_levels[ii].idx_begin = previous_idx;
+				_levels[ii].hash_domain =  (( (uint64_t) (_hash_domain * pow(_proba_collision,ii)) + 63) / 64 ) * 64;
+				if(_levels[ii].hash_domain == 0 )
+					_levels[ii].hash_domain  = 64 ;
+				previous_idx += _levels[ii].hash_domain;
+				if (_levels[ii].bitset.size() < _levels[ii].hash_domain) corrupt();
+			}
+			_final_hash.clear();
+			size_t final_hash_size = 0;
+			is.read(reinterpret_cast<char *>(&final_hash_size), sizeof(size_t));
+			if (!is.good() || budget < sizeof(size_t)) corrupt();
+			budget -= sizeof(size_t);
+			if (final_hash_size > budget / (sizeof(elem_t) + sizeof(uint64_t)) || final_hash_size != _nelem - _lastbitsetrank) corrupt();
+			for(unsigned int ii=0; ii<final_hash_size; ii++)
+			{
+				elem_t key;
+				uint64_t value;
+				is.read(reinterpret_cast<char *>(&key), sizeof(elem_t));
+				is.read(reinterpret_cast<char *>(&value), sizeof(uint64_t));
+				if (!is.good() || value >= final_hash_size) corrupt();
+				_final_hash[key] = value;
+			}
+			_built = _nelem > 0;
+			if (_built && _nb_levels == 0) corrupt();
+		}
+
 		void load(std::istream& is)
 		{
 
@@ -1233,7 +1382,7 @@ we need this 2-functors scheme because HashFunctors won't work with unordered_ma
 
 				_final_hash[key] = value;
 			}
-			_built = true;
+			_built = _nelem > 0;
 		}
 
 
@@ -1415,12 +1564,13 @@ we need this 2-functors scheme because HashFunctors won't work with unordered_ma
 				t_arg.it_p = std::static_pointer_cast<void>(std::make_shared<disklevel_it_type>(data_iterator_level.begin()));
 				t_arg.until_p = std::static_pointer_cast<void>(std::make_shared<disklevel_it_type>(data_iterator_level.end()));
 				
+				if (_num_thread == 1) thread_processLevel<elem_t, Hasher_t, Range, disklevel_it_type>(&t_arg); else /* 9.5.1: one thread runs inline (no extra thread per MPHF) */
 				for(int ii=0;ii<_num_thread;ii++)
 					pthread_create (&tab_threads[ii], NULL,  thread_processLevel<elem_t, Hasher_t, Range, disklevel_it_type>, &t_arg); //&t_arg[ii]
 			
 			
 				//must join here before the block is closed and file_binary is destroyed (and closes the file)
-				for(int ii=0;ii<_num_thread;ii++)
+				for(int ii=0;ii<_num_thread && _num_thread != 1;ii++)
 				{
 					pthread_join(tab_threads[ii], NULL);
 				}
@@ -1441,18 +1591,20 @@ we need this 2-functors scheme because HashFunctors won't work with unordered_ma
 					/* we'd like to do t_arg.it = data_iterator.begin() but types are different;
 					 so, casting to (void*) because of that; and we remember the type in the template */
 					
-					for(int ii=0;ii<_num_thread;ii++)
+					if (_num_thread == 1) thread_processLevel<elem_t, Hasher_t, Range, fastmode_it_type>(&t_arg); else /* 9.5.1: one thread runs inline (no extra thread per MPHF) */
+				for(int ii=0;ii<_num_thread;ii++)
 						pthread_create (&tab_threads[ii], NULL,  thread_processLevel<elem_t, Hasher_t, Range, fastmode_it_type>, &t_arg); //&t_arg[ii]
 					
 					
 				}
 				else
 				{
-					for(int ii=0;ii<_num_thread;ii++)
+					if (_num_thread == 1) thread_processLevel<elem_t, Hasher_t, Range, decltype(input_range.begin())>(&t_arg); else /* 9.5.1: one thread runs inline (no extra thread per MPHF) */
+				for(int ii=0;ii<_num_thread;ii++)
 						pthread_create (&tab_threads[ii], NULL,  thread_processLevel<elem_t, Hasher_t, Range, decltype(input_range.begin())>, &t_arg); //&t_arg[ii]
 				}
 				//joining
-				for(int ii=0;ii<_num_thread;ii++)
+				for(int ii=0;ii<_num_thread && _num_thread != 1;ii++)
 				{
 					pthread_join(tab_threads[ii], NULL);
 				}
